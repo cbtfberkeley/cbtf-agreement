@@ -1,0 +1,1111 @@
+<html lang="en"><head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+            }
+            const screenshot = await htmlToImage.toPng(rootElement, {
+              imagePlaceholder:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+            });
+            window.parent.postMessage({
+              type: 'screenshotData',
+              data: screenshot,
+            }, '*');
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CBTF Testing Agreement</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        body {
+            font-family: 'Calibri', 'Arial', sans-serif;
+            background: #f5f5f5;
+            padding: 40px 20px;
+        }
+
+        .document-container {
+            max-width: 850px;
+            margin: 0 auto;
+            background: white;
+            padding: 60px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+
+        .header {
+            text-align: center;
+            margin-bottom: 40px;
+            padding-bottom: 20px;
+            border-bottom: 3px solid #003262;
+        }
+
+        .logo-space {
+            height: 60px;
+            margin-bottom: 20px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 24px;
+            font-weight: bold;
+            color: #003262;
+        }
+
+        .document-title {
+            font-size: 28px;
+            font-weight: bold;
+            color: #003262;
+            margin-bottom: 10px;
+        }
+
+        .document-subtitle {
+            font-size: 16px;
+            color: #666;
+        }
+
+        .intro-section {
+            margin-bottom: 30px;
+            line-height: 1.6;
+            color: #333;
+        }
+
+        .intro-section p {
+            margin-bottom: 15px;
+        }
+
+        .instructor-info {
+            background: #f8f9fa;
+            padding: 25px;
+            border-radius: 8px;
+            margin-bottom: 30px;
+            border-left: 4px solid #003262;
+        }
+
+        .info-row {
+            display: grid;
+            grid-template-columns: 200px 1fr;
+            margin-bottom: 15px;
+            align-items: center;
+        }
+
+        .info-label {
+            font-weight: bold;
+            color: #003262;
+        }
+
+        .info-input {
+            border: 1px solid #ccc;
+            padding: 8px 12px;
+            border-radius: 4px;
+            font-size: 14px;
+            width: 100%;
+        }
+
+        .info-input:focus {
+            outline: none;
+            border-color: #003262;
+            box-shadow: 0 0 0 2px rgba(0,50,98,0.1);
+        }
+
+        .requirements-section {
+            margin-bottom: 30px;
+        }
+
+        .section-header {
+            font-size: 20px;
+            font-weight: bold;
+            color: #003262;
+            margin-bottom: 20px;
+            padding-bottom: 10px;
+            border-bottom: 2px solid #FDB515;
+        }
+
+        .checklist {
+            margin-bottom: 20px;
+        }
+
+        .checklist-item {
+            display: grid;
+            grid-template-columns: 30px 1fr;
+            gap: 15px;
+            margin-bottom: 20px;
+            padding: 20px;
+            background: #fafbfc;
+            border: 1px solid #e1e4e8;
+            border-radius: 6px;
+            transition: all 0.3s ease;
+        }
+
+        .checklist-item:hover {
+            background: #f6f8fa;
+            border-color: #003262;
+        }
+
+        .checklist-item.checked {
+            background: #e8f5e9;
+            border-color: #4caf50;
+        }
+
+        .checkbox-wrapper {
+            display: flex;
+            align-items: flex-start;
+            padding-top: 2px;
+        }
+
+        .checkbox {
+            width: 22px;
+            height: 22px;
+            border: 2px solid #003262;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+
+        .item-content {
+            flex: 1;
+        }
+
+        .item-title {
+            font-weight: 600;
+            color: #333;
+            margin-bottom: 5px;
+            line-height: 1.5;
+        }
+
+        .item-note {
+            font-size: 13px;
+            color: #666;
+            font-style: italic;
+            margin-top: 5px;
+        }
+
+        .new-instructor-badge {
+            display: inline-block;
+            background: #FDB515;
+            color: #003262;
+            padding: 3px 10px;
+            border-radius: 4px;
+            font-size: 12px;
+            font-weight: bold;
+            margin-bottom: 5px;
+        }
+
+        .signature-section {
+            margin-top: 50px;
+            padding-top: 30px;
+            border-top: 2px solid #e1e4e8;
+        }
+
+        .signature-grid {
+            display: grid;
+            grid-template-columns: 1fr;
+            gap: 30px;
+            margin-top: 30px;
+        }
+
+        .signature-block {
+            margin-bottom: 20px;
+        }
+
+        .signature-label {
+            font-weight: bold;
+            color: #003262;
+            margin-bottom: 10px;
+        }
+
+        .signature-input {
+            border: 1px solid #ccc;
+            padding: 10px 12px;
+            border-radius: 4px;
+            font-size: 14px;
+            width: 100%;
+            font-family: 'Brush Script MT', cursive, 'Segoe UI', sans-serif;
+            font-size: 18px;
+        }
+
+        .signature-input:focus {
+            outline: none;
+            border-color: #003262;
+            box-shadow: 0 0 0 2px rgba(0,50,98,0.1);
+        }
+
+        .date-input {
+            border: 1px solid #ccc;
+            padding: 8px 12px;
+            border-radius: 4px;
+            font-size: 14px;
+            width: 200px;
+        }
+
+        .date-input:focus {
+            outline: none;
+            border-color: #003262;
+            box-shadow: 0 0 0 2px rgba(0,50,98,0.1);
+        }
+
+        .acknowledgment {
+            background: #fff9e6;
+            border: 1px solid #FDB515;
+            border-radius: 6px;
+            padding: 20px;
+            margin-top: 30px;
+            margin-bottom: 30px;
+        }
+
+        .acknowledgment p {
+            color: #333;
+            line-height: 1.6;
+            margin-bottom: 10px;
+        }
+
+        .footer {
+            margin-top: 40px;
+            padding-top: 20px;
+            border-top: 1px solid #e1e4e8;
+            text-align: center;
+            color: #666;
+            font-size: 12px;
+        }
+
+        .button-container {
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            display: flex;
+            gap: 10px;
+        }
+
+        .action-btn {
+            background: #003262;
+            color: white;
+            border: none;
+            padding: 12px 25px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-weight: 600;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.2);
+            transition: all 0.3s ease;
+            font-size: 14px;
+        }
+
+        .action-btn:hover:not(:disabled) {
+            background: #002145;
+            transform: translateY(-2px);
+            box-shadow: 0 6px 15px rgba(0,0,0,0.3);
+        }
+
+        .action-btn:disabled {
+            background: #ccc;
+            cursor: not-allowed;
+        }
+
+        .submit-btn {
+            background: #27ae60;
+        }
+
+        .submit-btn:hover:not(:disabled) {
+            background: #229954;
+        }
+
+        .print-btn {
+            background: #FDB515;
+            color: #003262;
+        }
+
+        .print-btn:hover {
+            background: #eaa500;
+        }
+
+        @media print {
+            body {
+                background: white;
+                padding: 0;
+            }
+            .document-container {
+                box-shadow: none;
+                padding: 40px;
+            }
+            .button-container {
+                display: none;
+            }
+        }
+
+        .important-notice {
+            background: #ffe5e5;
+            border-left: 4px solid #dc3545;
+            padding: 15px 20px;
+            margin: 20px 0;
+            border-radius: 4px;
+        }
+
+        .important-notice strong {
+            color: #dc3545;
+        }
+
+        .modal {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0,0,0,0.5);
+            z-index: 1000;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .modal.active {
+            display: flex;
+        }
+
+        .modal-content {
+            background: white;
+            padding: 40px;
+            border-radius: 10px;
+            max-width: 500px;
+            text-align: center;
+            box-shadow: 0 10px 40px rgba(0,0,0,0.3);
+        }
+
+        .modal-content h2 {
+            color: #27ae60;
+            margin-bottom: 20px;
+        }
+
+        .modal-content p {
+            margin-bottom: 20px;
+            line-height: 1.6;
+        }
+
+        .modal-btn {
+            background: #003262;
+            color: white;
+            border: none;
+            padding: 12px 30px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-weight: 600;
+            font-size: 14px;
+        }
+
+        .modal-btn:hover {
+            background: #002145;
+        }
+
+        .validation-error {
+            color: #dc3545;
+            font-size: 12px;
+            margin-top: 5px;
+            display: none;
+        }
+
+        .validation-error.show {
+            display: block;
+        }
+
+        .progress-indicator {
+            margin: 20px 0;
+            padding: 15px;
+            background: #e3f2fd;
+            border-radius: 6px;
+            text-align: center;
+        }
+
+        .progress-bar {
+            height: 10px;
+            background: #e0e0e0;
+            border-radius: 5px;
+            overflow: hidden;
+            margin: 10px 0;
+        }
+
+        .progress-fill {
+            height: 100%;
+            background: linear-gradient(90deg, #27ae60, #2ecc71);
+            transition: width 0.3s ease;
+            width: 0%;
+        }
+
+        .progress-text {
+            font-weight: 600;
+            color: #003262;
+        }
+    </style>
+</head>
+<body id="artifacts-component-root-html">
+    <div class="button-container">
+        <button class="action-btn print-btn" onclick="window.print()">🖨️ Print</button>
+        <button class="action-btn" onclick="downloadHTML()" style="background: #e74c3c;">💾 Download HTML File</button>
+        <button class="action-btn submit-btn" id="submitBtn" onclick="submitForm()">📧 Submit Form</button>
+    </div>
+
+    <div class="document-container">
+        <!-- Header -->
+        <div class="header">
+            <div class="logo-space">UC Berkeley CBTF</div>
+            <h1 class="document-title">Computer-Based Testing Facility</h1>
+            <p class="document-subtitle">Instructor Agreement &amp; Requirements Checklist</p>
+        </div>
+
+        <!-- Introduction -->
+        <div class="intro-section">
+            <p>This agreement outlines the requirements for instructors utilizing the Computer-Based Testing Facility (CBTF) for their course assessments. By signing this document, you acknowledge that you have read, understood, and agree to complete all required setup tasks prior to your first examination.</p>
+            
+            <p><strong>Please complete all items below and submit this form to confirm your understanding of CBTF requirements.</strong></p>
+        </div>
+
+        <!-- Progress Indicator -->
+        <div class="progress-indicator">
+            <div class="progress-text">Completion Progress: <span id="progressPercent">0%</span></div>
+            <div class="progress-bar">
+                <div class="progress-fill" id="progressBar" style="width: 0%;"></div>
+            </div>
+        </div>
+
+        <!-- Instructor Information -->
+        <div class="instructor-info">
+            <h2 class="section-header" style="margin-top: 0; border: none; padding-bottom: 15px;">Instructor Information</h2>
+            
+            <div class="info-row">
+                <div class="info-label">Instructor Name: *</div>
+                <div>
+                    <input type="text" class="info-input" id="instructorName" required="">
+                    <div class="validation-error" id="error-instructorName">This field is required</div>
+                </div>
+            </div>
+            
+            <div class="info-row">
+                <div class="info-label">Course Name &amp; Number: *</div>
+                <div>
+                    <input type="text" class="info-input" id="courseName" required="">
+                    <div class="validation-error" id="error-courseName">This field is required</div>
+                </div>
+            </div>
+            
+            <div class="info-row">
+                <div class="info-label">Semester: *</div>
+                <div>
+                    <input type="text" class="info-input" id="semester" placeholder="e.g., Fall 2025" required="">
+                    <div class="validation-error" id="error-semester">This field is required</div>
+                </div>
+            </div>
+            
+            <div class="info-row">
+                <div class="info-label">Email Address: *</div>
+                <div>
+                    <input type="email" class="info-input" id="email" required="">
+                    <div class="validation-error" id="error-email">Valid email is required</div>
+                </div>
+            </div>
+
+            <div class="info-row">
+                <div class="info-label">Phone Number:</div>
+                <div>
+                    <input type="tel" class="info-input" id="phone">
+                </div>
+            </div>
+        </div>
+
+        <!-- Important Notice -->
+        <div class="important-notice">
+            <strong>⚠️ IMPORTANT:</strong> All requirements must be completed at least 5 days before self-reservations open for your first exam. Failure to complete these requirements may result in testing delays or cancellations.
+        </div>
+
+        <!-- Requirements Checklist -->
+        <div class="requirements-section">
+            <h2 class="section-header">Required Setup Tasks</h2>
+            <p style="margin-bottom: 20px; color: #666;">Check each box to confirm completion of the following requirements:</p>
+
+            <div class="checklist">
+                <!-- Item 1 -->
+                <div class="checklist-item" data-checkbox="1">
+                    <div class="checkbox-wrapper">
+                        <input type="checkbox" class="checkbox" id="check1">
+                    </div>
+                    <div class="item-content">
+                        <div class="new-instructor-badge">NEW INSTRUCTOR</div>
+                        <div class="item-title">Create course on PrairieLearn</div>
+                        <div class="item-note">Ensure your course has been properly created and configured on the PrairieLearn platform</div>
+                    </div>
+                </div>
+
+                <!-- Item 2 -->
+                <div class="checklist-item" data-checkbox="2">
+                    <div class="checkbox-wrapper">
+                        <input type="checkbox" class="checkbox" id="check2">
+                    </div>
+                    <div class="item-content">
+                        <div class="item-title">Upload student roster to PrairieTest course</div>
+                        <div class="item-note">Complete and accurate student roster must be uploaded to enable student access</div>
+                    </div>
+                </div>
+
+                <!-- Item 3 -->
+                <div class="checklist-item" data-checkbox="3">
+                    <div class="checkbox-wrapper">
+                        <input type="checkbox" class="checkbox" id="check3">
+                    </div>
+                    <div class="item-content">
+                        <div class="item-title">Add additional staff to PrairieTest course instance</div>
+                        <div class="item-note">Include all TAs, GSIs, and other staff members who need access to course administration</div>
+                    </div>
+                </div>
+
+                <!-- Item 4 -->
+                <div class="checklist-item" data-checkbox="4">
+                    <div class="checkbox-wrapper">
+                        <input type="checkbox" class="checkbox" id="check4">
+                    </div>
+                    <div class="item-content">
+                        <div class="item-title">Send DSP accommodations list to cbt-help@berkeley.edu</div>
+                        <div class="item-note"><strong>DEADLINE:</strong> Must be sent at least 5 days before self-reservations open for your first exam</div>
+                    </div>
+                </div>
+
+                <!-- Item 5 -->
+                <div class="checklist-item" data-checkbox="5">
+                    <div class="checkbox-wrapper">
+                        <input type="checkbox" class="checkbox" id="check5">
+                    </div>
+                    <div class="item-content">
+                        <div class="item-title">Send email blurb to students about CBTF</div>
+                        <div class="item-note">Communicate CBTF policies, procedures, and exam dates to all enrolled students</div>
+                    </div>
+                </div>
+
+                <!-- Item 6 -->
+                <div class="checklist-item" data-checkbox="6">
+                    <div class="checkbox-wrapper">
+                        <input type="checkbox" class="checkbox" id="check6">
+                    </div>
+                    <div class="item-content">
+                        <div class="item-title">Present CBTF PowerPoint slides in lecture</div>
+                        <div class="item-note">Show the official CBTF presentation slides at the end of a lecture to ensure students are informed</div>
+                    </div>
+                </div>
+
+                <!-- Item 7 -->
+                <div class="checklist-item" data-checkbox="7">
+                    <div class="checkbox-wrapper">
+                        <input type="checkbox" class="checkbox" id="check7">
+                    </div>
+                    <div class="item-content">
+                        <div class="item-title">Have students log in to PrairieTest once</div>
+                        <div class="item-note">Require students to complete an initial login and provide them with self-reservation opening dates for each exam</div>
+                    </div>
+                </div>
+
+                <!-- Item 8 -->
+                <div class="checklist-item" data-checkbox="8">
+                    <div class="checkbox-wrapper">
+                        <input type="checkbox" class="checkbox" id="check8">
+                    </div>
+                    <div class="item-content">
+                        <div class="item-title">Link assessments from PrairieLearn to PrairieTest</div>
+                        <div class="item-note">Properly configure and link all exam assessments between PrairieLearn and PrairieTest platforms</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Acknowledgment -->
+        <div class="acknowledgment">
+            <p><strong>By signing below, I acknowledge that:</strong></p>
+            <ul style="margin-left: 20px; margin-top: 10px;">
+                <li style="margin-bottom: 8px;">I have read and understand all CBTF requirements listed above</li>
+                <li style="margin-bottom: 8px;">I will complete all checklist items prior to my first examination</li>
+                <li style="margin-bottom: 8px;">I understand that failure to complete requirements may impact my students' ability to take exams</li>
+                <li style="margin-bottom: 8px;">I will communicate CBTF policies and procedures clearly to my students</li>
+                <li>I will contact cbt-help@berkeley.edu if I have questions or need assistance</li>
+            </ul>
+        </div>
+
+        <!-- Signature Section -->
+        <div class="signature-section">
+            <h2 class="section-header">Signature</h2>
+            
+            <div class="signature-grid">
+                <div class="signature-block">
+                    <div class="signature-label">Electronic Signature (Type your full name): *</div>
+                    <input type="text" class="signature-input" id="signature" placeholder="Type your full name here" required="">
+                    <div class="validation-error" id="error-signature">Signature is required</div>
+                </div>
+
+                <div class="signature-block">
+                    <div class="signature-label">Date: *</div>
+                    <input type="date" class="date-input" id="signatureDate" required="">
+                    <div class="validation-error" id="error-signatureDate">Date is required</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Footer -->
+        <div class="footer">
+            <p>Computer-Based Testing Facility | UC Berkeley</p>
+            <p>For assistance, contact: cbt-help@berkeley.edu</p>
+            <p style="margin-top: 10px; font-style: italic;">This document serves as a binding agreement between the instructor and CBTF</p>
+        </div>
+    </div>
+
+    <!-- Success Modal -->
+    <div class="modal" id="successModal">
+        <div class="modal-content">
+            <h2>✅ Email Opened!</h2>
+            <p>Your email client should have opened with all the form information pre-filled.</p>
+            <p><strong>Next Step:</strong> Simply click "Send" in your email to submit the agreement to CBTF.</p>
+            <button class="modal-btn" onclick="closeModal()">Close</button>
+        </div>
+    </div>
+
+    <script>
+        // Initialize date to today
+        document.getElementById('signatureDate').valueAsDate = new Date();
+
+        // Track checkbox changes
+        document.querySelectorAll('.checkbox').forEach(checkbox => {
+            checkbox.addEventListener('change', function() {
+                const item = this.closest('.checklist-item');
+                if (this.checked) {
+                    item.classList.add('checked');
+                } else {
+                    item.classList.remove('checked');
+                }
+                updateProgress();
+            });
+        });
+
+        // Track input changes for progress
+        document.querySelectorAll('.info-input, .signature-input, .date-input').forEach(input => {
+            input.addEventListener('input', updateProgress);
+            input.addEventListener('change', updateProgress);
+        });
+
+        function updateProgress() {
+            const totalItems = 8 + 5; // 8 checkboxes + 5 required fields
+            let completed = 0;
+
+            // Count checked boxes
+            document.querySelectorAll('.checkbox:checked').forEach(() => completed++);
+
+            // Count filled required fields
+            const requiredFields = ['instructorName', 'courseName', 'semester', 'email', 'signature'];
+            requiredFields.forEach(fieldId => {
+                const field = document.getElementById(fieldId);
+                if (field && field.value.trim()) completed++;
+            });
+
+            const percentage = Math.round((completed / totalItems) * 100);
+            document.getElementById('progressPercent').textContent = percentage + '%';
+            document.getElementById('progressBar').style.width = percentage + '%';
+        }
+
+        function validateForm() {
+            let isValid = true;
+            const requiredFields = [
+                { id: 'instructorName', type: 'text' },
+                { id: 'courseName', type: 'text' },
+                { id: 'semester', type: 'text' },
+                { id: 'email', type: 'email' },
+                { id: 'signature', type: 'text' },
+                { id: 'signatureDate', type: 'date' }
+            ];
+
+            // Reset error messages
+            document.querySelectorAll('.validation-error').forEach(error => {
+                error.classList.remove('show');
+            });
+
+            // Validate required fields
+            requiredFields.forEach(field => {
+                const input = document.getElementById(field.id);
+                const error = document.getElementById('error-' + field.id);
+                
+                if (!input.value.trim()) {
+                    error.classList.add('show');
+                    isValid = false;
+                } else if (field.type === 'email' && !isValidEmail(input.value)) {
+                    error.classList.add('show');
+                    isValid = false;
+                }
+            });
+
+            return isValid;
+        }
+
+        function isValidEmail(email) {
+            return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+        }
+
+        function submitForm() {
+            if (!validateForm()) {
+                alert('Please fill in all required fields (marked with *)');
+                return;
+            }
+
+            // Get all form data
+            const instructorName = document.getElementById('instructorName').value;
+            const courseName = document.getElementById('courseName').value;
+            const semester = document.getElementById('semester').value;
+            const email = document.getElementById('email').value;
+            const phone = document.getElementById('phone').value;
+            const signature = document.getElementById('signature').value;
+            const signatureDate = document.getElementById('signatureDate').value;
+
+            // Get checklist items
+            const checklistItems = [
+                'Create course on PrairieLearn',
+                'Upload student roster to PrairieTest course',
+                'Add additional staff to PrairieTest course instance',
+                'Send DSP accommodations list to cbt-help@berkeley.edu (at least 5 days before first exam)',
+                'Send email blurb to students about CBTF',
+                'Present CBTF PowerPoint slides in lecture',
+                'Have students log in to PrairieTest once',
+                'Link assessments from PrairieLearn to PrairieTest'
+            ];
+
+            let checklistText = '';
+            checklistItems.forEach((item, index) => {
+                const checked = document.getElementById('check' + (index + 1)).checked;
+                checklistText += `${checked ? '[X]' : '[ ]'} ${item}\n`;
+            });
+
+            // Create email body
+            const emailSubject = `CBTF Testing Agreement - ${courseName} (${semester})`;
+            const emailBody = `CBTF Testing Agreement Submission
+
+INSTRUCTOR INFORMATION:
+Name: ${instructorName}
+Course: ${courseName}
+Semester: ${semester}
+Email: ${email}
+Phone: ${phone || 'Not provided'}
+
+REQUIREMENTS CHECKLIST:
+${checklistText}
+
+SIGNATURE:
+Electronic Signature: ${signature}
+Date: ${signatureDate}
+
+---
+This agreement confirms that I have read and understand all CBTF requirements and will complete all checklist items prior to my first examination.
+`;
+
+            // Create mailto link
+            const mailtoLink = `mailto:cbt-help@berkeley.edu?subject=${encodeURIComponent(emailSubject)}&body=${encodeURIComponent(emailBody)}`;
+            
+            // Open email client
+            window.location.href = mailtoLink;
+            
+            // Show success modal
+            document.getElementById('successModal').classList.add('active');
+        }
+
+        function closeModal() {
+            document.getElementById('successModal').classList.remove('active');
+        }
+
+        function downloadHTML() {
+            // Get the entire HTML document
+            const htmlContent = document.documentElement.outerHTML;
+            
+            // Create a Blob with the HTML content
+            const blob = new Blob([htmlContent], { type: 'text/html' });
+            
+            // Create a download link
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'CBTF-Testing-Agreement.html';
+            
+            // Trigger the download
+            document.body.appendChild(a);
+            a.click();
+            
+            // Clean up
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+        }
+
+        // Initialize progress
+        updateProgress();
+    </script>
+
+</body></html>
